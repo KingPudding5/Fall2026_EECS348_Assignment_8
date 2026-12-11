@@ -1,613 +1,582 @@
 /*
- * ============================================================================
- * Program Name : EECS 348 Assignment 7 - Object-Oriented MySQL Query Program
- * Description  : Connects to the EECS MySQL server (mysql.eecs.ku.edu) with
- *                MySQL Connector/C++, drops and rebuilds the five university
- *                tables from Assignment7SQLTables.zip under new names that end
- *                in 7 (Student7, Faculty7, Course7, Offering7, Enrollment7),
- *                then runs the twelve assignment queries in order and prints
- *                each query's number, its text, and its results as a table.
- * Inputs       : - MySQL username (348f26_<KU online id>), typed at the prompt
- *                  or given as the first command-line argument. The database
- *                  has the same name as the username.
- *                - MySQL password, typed at the prompt (not shown on screen).
- *                - Table definitions and rows from Assignment7SQLTables.zip
- *                  (student.SQL, faculty.SQL, course.SQL, offering.SQL,
- *                  enrollment.SQL), built into this file.
- * Outputs      : A status line for each table that is built, then for each of
- *                the 12 queries: "<number>. <query text>" followed by the
- *                result table and its row count. Queries 10 and 12 also show
- *                how many rows the INSERT/UPDATE changed. Errors go to stderr.
- * Build        : g++ Assignment7.cpp -o Assignment7 -lmysqlcppconn
- * Run          : ./Assignment7   (or ./Assignment7 348f26_<KU online id>)
- * Collaborators: None
- * Other sources: - Claude Opus 5.5 (Anthropic), run through the Google
- *                  Antigravity CLI (agy): https://antigravity.google and
- *                  https://www.anthropic.com/claude . Its generated program
- *                  was the starting point; every block below says whether it
- *                  came from Claude, was changed by me, or was written by me.
- *                - Gemini 4 Neon (Google), same CLI, compared in the GenAI
- *                  analysis; the idea of reusing one Statement came from it.
- *                - MySQL Connector/C++ 1.1 Developer Guide:
- *                  https://dev.mysql.com/doc/connector-cpp/1.1/en/
- * Author       : Justin Whitaker
- * Creation Date: December 1, 2026
- * ============================================================================
+ * Program: EECS 348 Assignment 8
+ * Description: MySQL Facade to run 12 queries.
+ * Inputs: MySQL password entered at runtime. course.csv, enrollment.csv,
+ *         faculty.csv, offering.csv, and student.csv.
+ * Outputs: Table load counts, query descriptions and result tables, and the
+ *          affected-row counts for INSERT and UPDATE. Errors go to stderr.
+ * Collaborators: Justin Whitaker wrote the Assignment 7 code I started from.
+ * Other sources: Claude Opus 5.5 and Codex Sol 6.2. Justin's original credits Claude Opus 5.5
+ *                and Gemini 4 Neon.
+ * Author: Francis Tryban
+ * Creation date: December 10, 2026
  */
 
-#include <mysql_driver.h>               // MySQL_Driver class and get_mysql_driver_instance()
-#include <mysql_connection.h>           // the MySQL version of sql::Connection
-#include <cppconn/statement.h>          // sql::Statement, used to send SQL text to the server
-#include <cppconn/resultset.h>          // sql::ResultSet, the rows a SELECT sends back
-#include <cppconn/resultset_metadata.h> // sql::ResultSetMetaData, for column counts and names
-#include <cppconn/exception.h>          // sql::SQLException, thrown when the server reports an error
+// MySQL headers (course handout and Codex).
+#include <mysql_driver.h> // get the MySQL driver
+#include <mysql_connection.h> // connection to the server
+#include <cppconn/statement.h> // send SQL commands
+#include <cppconn/resultset.h> // rows we get back
+#include <cppconn/resultset_metadata.h> // column names and count
+#include <cppconn/exception.h> // MySQL errors
 
-#include <iostream>                     // std::cout, std::cerr, std::cin
-#include <memory>                       // std::unique_ptr, frees Connector objects automatically
-#include <stdexcept>                    // std::runtime_error for input problems
-#include <string>                       // std::string
-#include <vector>                       // std::vector for headings, rows and lists of objects
-#include <cstddef>                      // std::size_t
-#include <termios.h>                    // terminal settings, used to hide the password while typing
-#include <unistd.h>                     // STDIN_FILENO and isatty()
+// C++ and terminal headers (Codex).
+#include <cstddef>
+#include <cstdint>
+#include <fstream> // read the CSV files
+#include <iostream> // print to the screen and read input
+#include <memory> // clean up the MySQL objects
+#include <stdexcept>
+#include <string>
+#include <utility> // move rows into the grid
+#include <vector> // lists for the rows and widths
+#include <termios.h> // hide the password when you type
+#include <unistd.h> // check if input is a terminal
 
 // ---------------------------------------------------------------------------
-// Block: Credentials
-// Source: Claude Opus 5.5 (unchanged apart from comments, which are mine).
-// Holds one MySQL login. On the EECS server the database name is the same as
-// the username, so getDatabase() hands back the username.
-// ---------------------------------------------------------------------------
-class Credentials {
+// PasswordPrompt
+// From Justin's code, adapted by Codex.
+class PasswordPrompt {
 public:
-    Credentials(const std::string& user, const std::string& pass)  // build from a username and a password
-        : username(user), password(pass) {}                         // copy both into the members
+    std::string read() const {
+        std::cout << "Enter MySQL password for 348f26_f969t007: " << std::flush; // show this before waiting for input
+        termios savedSettings;
+        bool echoDisabled = false;
 
-    const std::string& getUsername() const { return username; }    // the login name, e.g. 348f26_l367r860
-    const std::string& getPassword() const { return password; }    // the password that was typed in
-    const std::string& getDatabase() const { return username; }    // database to USE (same as the username)
+        // If we are in a terminal, save the settings and hide what we type.
+        if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &savedSettings) == 0) {
+            termios hiddenSettings = savedSettings;
+            hiddenSettings.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+            echoDisabled = tcsetattr(STDIN_FILENO, TCSANOW, &hiddenSettings) == 0;
+        }
 
-private:
-    std::string username;   // MySQL account name
-    std::string password;   // MySQL password, only kept in memory while the program runs
-};
-
-// ---------------------------------------------------------------------------
-// Block: CredentialPrompter
-// Source: Claude Opus 5.5, changed by Justin Whitaker.
-// Changes: no longer glues "348f26_" onto whatever was typed (that turned a
-// mistyped or different-term account name into a wrong one); stops with a
-// clear message when the username or password cannot be read (for example at
-// end of input) instead of trying to log in with an empty password; strips a
-// stray '\r' from the password when input comes from a Windows-edited file.
-// ---------------------------------------------------------------------------
-class CredentialPrompter {
-public:
-    // Get the username (command line or prompt) and the hidden password.
-    Credentials obtain(int argc, char* argv[]) const {
-        std::string user;                                          // the username, filled in below
-        if (argc > 1) {                                            // was a username given on the command line?
-            user = argv[1];                                        // yes: use it
-        } else {                                                   // no: ask for it
-            std::cout << "Enter MySQL username (e.g. 348f26_l367r860): " << std::flush;  // show the prompt now
-            if (!std::getline(std::cin, user)) {                   // read one line; false means input ended
-                throw std::runtime_error("No MySQL username was entered.");  // stop with a clear message
-            }
+        // Read the password and put the old terminal settings back.
+        std::string password;
+        const bool readPassword = static_cast<bool>(std::getline(std::cin, password));
+        if (echoDisabled) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &savedSettings); // put the old terminal settings back
         }
-        user = trim(user);                                         // drop spaces/newline characters around it
-        if (user.empty()) {                                        // nothing left after trimming?
-            throw std::runtime_error("A MySQL username is required.");  // cannot log in without one
+        std::cout << '\n';
+        if (!readPassword) {
+            throw std::runtime_error("No MySQL password was entered.");
         }
-        std::string pass = readHidden("Enter MySQL password for " + user + ": ");  // read the password with echo off
-        return Credentials(user, pass);                            // hand back both values together
-    }
-
-private:
-    // Remove leading and trailing blanks, tabs, carriage returns and newlines.
-    static std::string trim(const std::string& raw) {
-        const std::string blanks = " \t\r\n";                      // characters counted as blank
-        std::size_t first = raw.find_first_not_of(blanks);         // position of the first real character
-        if (first == std::string::npos) {                          // the whole string was blank
-            return "";                                             // so the result is empty
+        if (!password.empty() && password.back() == '\r') {
+            password.pop_back(); // drop the extra CR from Windows line endings
         }
-        std::size_t last = raw.find_last_not_of(blanks);           // position of the last real character
-        return raw.substr(first, last - first + 1);                // keep only the part between them
-    }
-
-    // Print a prompt, then read one line without echoing it to the screen.
-    static std::string readHidden(const std::string& prompt) {
-        std::cout << prompt << std::flush;                         // show the prompt before waiting for input
-        termios oldSettings;                                       // copy of the terminal settings to restore later
-        bool isTerminal = isatty(STDIN_FILENO) &&                  // only touch settings when input is a real terminal
-                          tcgetattr(STDIN_FILENO, &oldSettings) == 0;  // and the current settings could be read
-        if (isTerminal) {                                          // a person is typing at a terminal
-            termios noEcho = oldSettings;                          // start from the current settings
-            noEcho.c_lflag &= ~static_cast<tcflag_t>(ECHO);        // switch off echo so the password stays hidden
-            tcsetattr(STDIN_FILENO, TCSANOW, &noEcho);             // apply the change right away
-        }
-        std::string value;                                         // the password, filled in by getline
-        bool gotLine = static_cast<bool>(std::getline(std::cin, value));  // read it and remember if that worked
-        if (isTerminal) {                                          // put the terminal back the way it was
-            tcsetattr(STDIN_FILENO, TCSANOW, &oldSettings);        // echo is on again
-        }
-        std::cout << std::endl;                                    // the Enter key was not echoed, so end the line here
-        if (!gotLine) {                                            // input ended before a password arrived
-            throw std::runtime_error("No MySQL password was entered.");  // stop instead of sending an empty password
-        }
-        if (!value.empty() && value[value.size() - 1] == '\r') {   // line ended with a Windows carriage return?
-            value.erase(value.size() - 1);                         // remove it so it is not sent as part of the password
-        }
-        return value;                                              // the password as typed
+        return password;
     }
 };
 
 // ---------------------------------------------------------------------------
-// Block: ResultTable
-// Source: Claude Opus 5.5 (unchanged apart from comments, which are mine).
-// Keeps a copy of one query result (column headings plus rows of text) and
-// prints it as a boxed table whose columns are as wide as their longest value.
-// The rows have to be stored first because the widths are only known after
-// every value has been seen.
-// ---------------------------------------------------------------------------
+// ResultTable
+// Read all the values so we know how wide to make each column.
+// From Justin's printer, changed with Codex.
 class ResultTable {
 public:
-    void addHeading(const std::string& heading) { headings.push_back(heading); }  // add one column name
-    void addRow(const std::vector<std::string>& row) { rows.push_back(row); }     // add one row of values
+    void addHeading(const std::string& heading) { headings.push_back(heading); }
+    void addRow(std::vector<std::string>&& row) { rows.push_back(std::move(row)); }
 
-    // Print the borders, headings, rows and a "(n rows)" line.
+    // Use the border above and below the headings.
+    // Then print each row on its own line and close the table.
     void print(std::ostream& out) const {
-        std::vector<std::size_t> widths = columnWidths();          // how wide each column must be
-        printBorder(out, widths);                                  // +-----+ line above the headings
-        printLine(out, headings, widths);                          // | heading | heading | line
-        printBorder(out, widths);                                  // +-----+ line under the headings
-        for (std::size_t r = 0; r < rows.size(); ++r) {            // go through the data rows in order
-            printLine(out, rows[r], widths);                       // print each one
+        std::vector<std::size_t> widths = columnWidths();
+        const std::string border = makeBorder(widths); // make the border once
+        out << border;
+        printLine(out, headings, widths); // headings go first
+        out << border;
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            printLine(out, rows[r], widths);
         }
-        if (!rows.empty()) {                                       // only close the box when it has rows
-            printBorder(out, widths);                              // +-----+ line under the last row
+        if (!rows.empty()) { // the line under the headings is enough if there are no rows
+            out << border;
         }
-        out << "(" << rows.size()                                  // how many rows the query returned
-            << (rows.size() == 1 ? " row)" : " rows)") << std::endl;  // singular or plural wording
+        out << "(" << rows.size() // how many rows?
+            << (rows.size() == 1 ? " row)" : " rows)") << '\n';
     }
 
 private:
-    std::vector<std::string> headings;              // column names in result order
-    std::vector<std::vector<std::string> > rows;    // every row, each value stored as text
+    // Save the headings and the grid until we are ready to print.
+    std::vector<std::string> headings;
+    std::vector<std::vector<std::string> > rows;
 
-    // Width of each column = length of its longest heading or value.
+    // check all the values before printing
+    // each column has to fit its heading and its longest value
     std::vector<std::size_t> columnWidths() const {
-        std::vector<std::size_t> widths(headings.size(), 0);       // one width per column, starting at zero
-        for (std::size_t c = 0; c < headings.size(); ++c) {        // the headings count too
-            widths[c] = headings[c].size();                        // start each width at its heading length
+        std::vector<std::size_t> widths(headings.size(), 0);
+        for (std::size_t c = 0; c < headings.size(); ++c) {
+            widths[c] = headings[c].size(); // start with the length of the heading
         }
-        for (std::size_t r = 0; r < rows.size(); ++r) {            // check every row
-            for (std::size_t c = 0; c < rows[r].size() && c < widths.size(); ++c) {  // and every value in it
-                if (rows[r][c].size() > widths[c]) {               // is this value longer than the width so far?
-                    widths[c] = rows[r][c].size();                 // then the column must grow to fit it
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            for (std::size_t c = 0; c < rows[r].size() && c < widths.size(); ++c) {
+                if (rows[r][c].size() > widths[c]) {
+                    widths[c] = rows[r][c].size(); // this value needs more room
                 }
             }
         }
-        return widths;                                             // final width for every column
+        return widths;
     }
 
-    // Print a line like +------+-----+ using the column widths.
-    void printBorder(std::ostream& out, const std::vector<std::size_t>& widths) const {
-        out << "+";                                                // left corner
-        for (std::size_t c = 0; c < widths.size(); ++c) {          // one segment per column
-            out << std::string(widths[c] + 2, '-') << "+";         // dashes cover the value plus a space each side
+    std::string makeBorder(const std::vector<std::size_t>& widths) const {
+        std::string border = "+"; // start the border with a plus
+        for (std::size_t width : widths) {
+            border.append(width + 2, '-'); // an extra space on each side
+            border += '+';
         }
-        out << std::endl;                                          // finish the border line
+        return border + '\n';
     }
 
-    // Print a line like | value | value | with each value padded on the right.
+    // Start the row with a bar. Print each value with its padding, then another bar.
     void printLine(std::ostream& out, const std::vector<std::string>& cells,
                    const std::vector<std::size_t>& widths) const {
-        out << "|";                                                // left edge
-        for (std::size_t c = 0; c < widths.size(); ++c) {          // one cell per column
-            std::string cell = (c < cells.size()) ? cells[c] : ""; // the value, or blank if the row is short
-            out << " " << cell                                     // a space, then the value
-                << std::string(widths[c] - cell.size(), ' ')       // spaces to fill the rest of the column
-                << " |";                                           // a space and the column divider
+        out << "|"; // start the row with a bar
+        for (std::size_t c = 0; c < widths.size(); ++c) {
+            std::string cell = (c < cells.size()) ? cells[c] : ""; // leave it blank if the row is missing a value
+            out << " " << cell
+                << std::string(widths[c] - cell.size(), ' ') // pad to the column width
+                << " |";
         }
-        out << std::endl;                                          // finish the row
+        out << '\n';
     }
 };
 
+// Save the result table and the number of rows changed here. Source: Codex.
+struct CommandResult {
+    ResultTable table;
+    std::uint64_t affectedRows = 0;
+};
+
 // ---------------------------------------------------------------------------
-// Block: DatabaseConnection
-// Source: Claude Opus 5.5, changed by Justin Whitaker.
-// Changes: creates ONE sql::Statement right after connecting and reuses it for
-// every DROP, CREATE, INSERT, UPDATE and SELECT (Claude made a new Statement
-// for each of its ~99 calls; the reuse idea came from Gemini 4 Neon's
-// executeBatch). The ResultSet is still read completely and freed inside
-// executeQuery, so no ResultSet ever outlives its Statement.
-// ---------------------------------------------------------------------------
-class DatabaseConnection {
+// MySqlFacade
+// The rest of the program sends all its SQL through sqlCommand.
+// Codex adapted the connection and result reading from Justin's program.
+class MySqlFacade {
 public:
-    explicit DatabaseConnection(const std::string& url) : hostUrl(url) {}  // remember which server to use
+    // Connect to the KU MySQL server.
+    explicit MySqlFacade(const std::string& password) {
 
-    // Log in, select the user's database and create the shared Statement.
-    void open(const Credentials& credentials) {
-        sql::mysql::MySQL_Driver* driver = sql::mysql::get_mysql_driver_instance();  // Connector's single driver object (never deleted by us)
-        connection.reset(driver->connect(hostUrl,                  // open a session on the server
-                                         credentials.getUsername(),  // with this username
-                                         credentials.getPassword()));  // and this password
-        connection->setSchema(credentials.getDatabase());          // same as typing USE <database>
-        statement.reset(connection->createStatement());            // one Statement object for the whole run
+        sql::mysql::MySQL_Driver* driver = sql::mysql::get_mysql_driver_instance();
+        const std::string account = "348f26_f969t007";
+        connection.reset(driver->connect("tcp://mysql.eecs.ku.edu:3306", account, password));
+        connection->setSchema(account); // pick my database on that server
+        statement.reset(connection->createStatement()); // create one statement to send the SQL
     }
 
-    // Run SQL that returns no rows (DROP, CREATE, INSERT, UPDATE).
-    // Returns how many rows the server says were changed.
-    int executeUpdate(const std::string& sqlText) {
-        return statement->executeUpdate(sqlText);                  // send it and pass back the changed-row count
-    }
-
-    // Run a SELECT and copy its headings and rows into a ResultTable.
-    ResultTable executeQuery(const std::string& sqlText) {
-        std::unique_ptr<sql::ResultSet> rs(statement->executeQuery(sqlText));  // run it; rs is freed when this method ends
-        sql::ResultSetMetaData* meta = rs->getMetaData();          // column information (owned by rs, so not deleted here)
-        unsigned int columnCount = meta->getColumnCount();         // how many columns the result has
-        ResultTable table;                                         // the copy that will be printed
-        for (unsigned int c = 1; c <= columnCount; ++c) {          // Connector numbers columns from 1
-            table.addHeading(meta->getColumnLabel(c).asStdString());  // label = alias if the query gave one
+    // All SQL goes through this method. Return the rows or the count MySQL gives us.
+    CommandResult sqlCommand(std::string sqlCommandText) {
+        CommandResult result;
+        if (!statement->execute(sqlCommandText)) { // did MySQL give us a table?
+            result.affectedRows = statement->getUpdateCount(); // if no table, get the rows affected
+            return result;
         }
-        while (rs->next()) {                                       // move to the next row until there are none left
-            std::vector<std::string> row;                          // text of the current row
-            for (unsigned int c = 1; c <= columnCount; ++c) {      // each column of that row
-                if (rs->isNull(c)) {                               // an SQL NULL has no text value
-                    row.push_back("NULL");                         // so show the word NULL
-                } else {                                           // any other value
-                    row.push_back(rs->getString(c).asStdString()); // read it as text
-                }
+
+        // Get the headings, then fill in the grid.
+        // print NULL if a value is missing
+        std::unique_ptr<sql::ResultSet> rows(statement->getResultSet());
+        sql::ResultSetMetaData* metadata = rows->getMetaData(); // info about the result columns
+        const unsigned int columns = metadata->getColumnCount();
+        for (unsigned int column = 1; column <= columns; ++column) { // MySQL starts at column 1
+            result.table.addHeading(metadata->getColumnLabel(column).asStdString());
+        }
+        while (rows->next()) {
+            std::vector<std::string> values; // start an empty row in the grid
+            for (unsigned int column = 1; column <= columns; ++column) {
+                values.push_back(rows->isNull(column)
+                    ? "NULL" : rows->getString(column).asStdString());
             }
-            table.addRow(row);                                     // keep the finished row
+            result.table.addRow(std::move(values)); // save the whole row without copying it
         }
-        return table;                                              // rs is released here, before the Statement
+        return result;
     }
 
 private:
-    std::string hostUrl;                          // server address, e.g. tcp://mysql.eecs.ku.edu:3306
-    std::unique_ptr<sql::Connection> connection;  // the open session; closed automatically at the end
-    std::unique_ptr<sql::Statement> statement;    // the single reused Statement (declared after connection,
-                                                  // so it is destroyed before the connection is)
+    // The statement gets cleaned up before the connection closes.
+    std::unique_ptr<sql::Connection> connection;
+    std::unique_ptr<sql::Statement> statement;
 };
 
 // ---------------------------------------------------------------------------
-// Block: TableDefinition
-// Source: Claude Opus 5.5, changed by Justin Whitaker.
-// Changes: holds ONE multi-row INSERT per table instead of a list of
-// one-row INSERTs, and prints the row count the server reports rather than
-// the number of strings in a list.
-// ---------------------------------------------------------------------------
+// TableDefinition
+// Take one CSV file and turn it into one INSERT.
+// Codex adapted Justin's table setup for the CSVs.
 class TableDefinition {
 public:
-    TableDefinition(const std::string& tableName,                  // e.g. Student7
-                    const std::string& createStatement,            // the CREATE TABLE text
-                    const std::string& insertStatement)            // one INSERT that adds every row
-        : name(tableName), createSql(createStatement), insertSql(insertStatement) {}  // store all three
 
-    // Drop the old copy (if any), create the table, and load all its rows.
-    void rebuild(DatabaseConnection& db) const {
-        db.executeUpdate("DROP TABLE IF EXISTS " + name);          // remove the table from a previous run
-        db.executeUpdate(createSql);                               // create it empty
-        int inserted = db.executeUpdate(insertSql);                // add every row in a single statement
-        std::cout << "  " << name << ": created, "                 // report the table name
-                  << inserted << " rows inserted" << std::endl;    // and how many rows the server stored
+    // Save the CREATE command and read the CSV to get the INSERT ready.
+    TableDefinition(const std::string& tableName, const std::string& createStatement,
+                    const std::string& csvFile, const std::vector<std::string>& columns)
+        : name(tableName), createSql(createStatement), insertSql(readInsert(csvFile, columns)) {}
+
+    // Drop the old copy, create the table again and load the starting rows.
+    void rebuild(MySqlFacade& db) const {
+        db.sqlCommand("DROP TABLE IF EXISTS " + name);
+        db.sqlCommand(createSql);
+        std::uint64_t inserted = 0;
+        if (!insertSql.empty()) {
+            inserted = db.sqlCommand(insertSql).affectedRows;
+        }
+        std::cout << "  " << name << ": created, " << inserted << " rows inserted\n"; // print how many rows went in
     }
 
 private:
-    std::string name;       // table name
-    std::string createSql;  // CREATE TABLE statement
-    std::string insertSql;  // multi-row INSERT statement
+    std::string name;
+    std::string createSql;
+    std::string insertSql;
+
+    // Cut the extra spaces off the front and back.
+    static std::string trim(const std::string& value) {
+        const std::size_t first = value.find_first_not_of(" \t\r");
+        if (first == std::string::npos) {
+            return "";
+        }
+        const std::size_t last = value.find_last_not_of(" \t\r");
+        return value.substr(first, last - first + 1);
+    }
+
+    // Read one CSV line and keep the values in the same order as the file.
+    static std::vector<std::string> parseRow(const std::string& line, const std::string& location) {
+        std::vector<std::string> fields;
+        std::size_t position = 0;
+        while (true) {
+            std::string value;
+            const std::size_t start = line.find_first_not_of(" \t", position);
+            // commas inside quotes stay in the value
+            if (start != std::string::npos && line[start] == '"') {
+                position = start + 1;
+                while (true) {
+                    const std::size_t quote = line.find('"', position);
+                    if (quote == std::string::npos) {
+                        throw std::runtime_error(location + ": unterminated quoted field.");
+                    }
+                    value.append(line, position, quote - position);
+                    position = quote + 1;
+                    if (position == line.size() || line[position] != '"') {
+                        break;
+                    }
+                    value += '"'; // two quotes in the CSV become one
+                    ++position;
+                }
+                position = line.find_first_not_of(" \t\r", position);
+                if (position != std::string::npos && line[position] != ',') {
+                    throw std::runtime_error(location + ": expected a comma after the quoted field.");
+                }
+            } else {
+                const std::size_t comma = line.find(',', position); // without quotes, the next comma ends the value
+                const std::size_t length = comma == std::string::npos ? comma : comma - position;
+                value = trim(line.substr(position, length));
+                position = comma;
+            }
+            fields.push_back(value); // keep blanks so the columns line up
+            if (position == std::string::npos) {
+                return fields;
+            }
+            ++position; // go past the comma
+        }
+    }
+
+    // Use NULL for a blank value. Put the other values in hex so quotes
+    // and backslashes stay part of the text. Convert the hire date for MySQL.
+    static std::string sqlValue(const std::string& value, const std::string& column) {
+        if (value.empty()) {
+            return "NULL";
+        }
+
+        const char digits[] = "0123456789ABCDEF";
+        std::string expression = "CONVERT(X'";
+        for (unsigned char byte : value) {
+            expression += digits[byte >> 4];
+            expression += digits[byte & 0x0F];
+        }
+        expression += "' USING utf8mb4)";
+        if (column == "FacHireDate") {
+            return "STR_TO_DATE(" + expression + ", '%c/%e/%Y')";
+        }
+        return expression;
+    }
+
+    // Check that the CSV headings have the right names and are in order.
+    std::string readInsert(const std::string& csvFile,
+                           const std::vector<std::string>& columns) const {
+        std::ifstream csv(csvFile);
+        std::string line;
+        if (!std::getline(csv, line)) {
+            throw std::runtime_error("Cannot read the header of " + csvFile + ".");
+        }
+        if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) {
+            line.erase(0, 3); // remove the extra bytes at the start if the file has them
+        }
+        if (parseRow(line, csvFile + ":1") != columns) {
+            throw std::runtime_error(csvFile + ": unexpected column names or order.");
+        }
+
+        // Put the column names in CSV order. Student ZIP is last in the CSV,
+        // so naming the columns here makes sure the ZIP goes in the right spot.
+        std::string insert = "INSERT INTO " + name + " (";
+        for (std::size_t column = 0; column < columns.size(); ++column) {
+            if (column != 0) {
+                insert += ", ";
+            }
+            insert += columns[column];
+        }
+        insert += ") VALUES ";
+
+        std::size_t lineNumber = 1;
+        bool hasRows = false;
+        while (std::getline(csv, line)) {
+            ++lineNumber;
+            if (trim(line).empty()) { // skip blank lines
+                continue;
+            }
+            const std::string location = csvFile + ":" + std::to_string(lineNumber); // keep the filename and line number for errors
+            const std::vector<std::string> values = parseRow(line, location);
+            if (values.size() != columns.size()) {
+                throw std::runtime_error(location + ": wrong number of fields.");
+            }
+            // each set of parentheses after VALUES is one row
+            if (hasRows) {
+                insert += ", "; // comma between rows
+            }
+            insert += '('; // start one row of VALUES
+            for (std::size_t column = 0; column < columns.size(); ++column) {
+                if (column != 0) {
+                    insert += ", ";
+                }
+                insert += sqlValue(values[column], columns[column]);
+            }
+            insert += ')';
+            hasRows = true;
+        }
+        if (!csv.eof() || csv.bad()) {
+            throw std::runtime_error("Error reading " + csvFile + ".");
+        }
+        return hasRows ? insert : ""; // no rows to add if the file only has headings
+    }
 };
 
 // ---------------------------------------------------------------------------
-// Block: DatabaseInitializer
-// Source: Claude Opus 5.5, changed by Justin Whitaker.
-// Changes: the table data is rewritten as one multi-row INSERT per table
-// (5 INSERT statements instead of 75). Column lists, values and data types
-// are copied exactly from the five .SQL files in Assignment7SQLTables.zip;
-// only the table names gain a 7.
-// ---------------------------------------------------------------------------
+// DatabaseInitializer
+// Read all five CSVs before dropping any tables. If a file is missing,
+// the old tables are still there. Schemas from the handout, setup adapted
+// from Justin's code with Codex.
 class DatabaseInitializer {
 public:
-    DatabaseInitializer() {                                        // build the list of five tables
-        tables.push_back(makeStudent());                           // Student7
-        tables.push_back(makeFaculty());                           // Faculty7
-        tables.push_back(makeCourse());                            // Course7
-        tables.push_back(makeOffering());                          // Offering7
-        tables.push_back(makeEnrollment());                        // Enrollment7
-    }
+    // Each section has the CREATE command, the file and its column order.
+    // The 8 at the end of the names keeps these separate from Assignment 7.
+    DatabaseInitializer() : tables{
 
-    // Rebuild every table so each run starts from the original data.
-    void rebuildAll(DatabaseConnection& db) const {
-        std::cout << "Creating and loading tables..." << std::endl;  // heading for the status lines
-        for (std::size_t i = 0; i < tables.size(); ++i) {          // each of the five tables in turn
-            tables[i].rebuild(db);                                 // drop, create and load it
+        // ----- Student8 -----
+        {"Student8", "CREATE TABLE Student8 (StdNo CHAR(11), StdFirstName VARCHAR(50), "
+            "StdLastName VARCHAR(50), StdCity VARCHAR(50), StdState CHAR(2), StdZip CHAR(10), "
+            "StdMajor CHAR(6), StdClass CHAR(6), StdGPA DECIMAL(3,2) DEFAULT 0, PRIMARY KEY (StdNo))",
+            "student.csv", {"StdNo", "StdFirstName", "StdLastName", "StdCity", "StdState",
+                            "StdMajor", "StdClass", "StdGPA", "StdZip"}},
+
+        // ----- Faculty8 -----
+        {"Faculty8", "CREATE TABLE Faculty8 (FacNo CHAR(11), FacFirstName VARCHAR(30), "
+            "FacLastName VARCHAR(30), FacCity VARCHAR(30), FacState CHAR(2), FacDept CHAR(10), "
+            "FacRank CHAR(4), FacSalary DECIMAL(10,2), FacSupervisor CHAR(11), FacHireDate DATE, "
+            "FacZipCode CHAR(10), PRIMARY KEY (FacNo))",
+            "faculty.csv", {"FacNo", "FacFirstName", "FacLastName", "FacCity", "FacState", "FacDept",
+                            "FacRank", "FacSalary", "FacSupervisor", "FacHireDate", "FacZipCode"}},
+
+        // ----- Course8 -----
+        {"Course8", "CREATE TABLE Course8 (CourseNo CHAR(6), CrsDesc VARCHAR(50), "
+            "CrsUnits INTEGER, PRIMARY KEY (CourseNo))",
+            "course.csv", {"CourseNo", "CrsDesc", "CrsUnits"}},
+
+        // ----- Offering8 -----
+        {"Offering8", "CREATE TABLE Offering8 (OfferNo INTEGER, CourseNo CHAR(6), OffTerm CHAR(6), "
+            "OffYear INTEGER, OffLocation VARCHAR(30), OffTime VARCHAR(10), FacNo CHAR(11), "
+            "OffDays CHAR(6) DEFAULT 'MW', PRIMARY KEY (OfferNo))",
+            "offering.csv", {"OfferNo", "CourseNo", "OffTerm", "OffYear", "OffLocation", "OffTime",
+                             "FacNo", "OffDays"}},
+
+        // ----- Enrollment8 -----
+        // The offering number and student ID together identify one grade.
+        {"Enrollment8", "CREATE TABLE Enrollment8 (OfferNo INTEGER, StdNo CHAR(11), "
+            "EnrGrade DECIMAL(3,2), PRIMARY KEY (OfferNo, StdNo))",
+            "enrollment.csv", {"OfferNo", "StdNo", "EnrGrade"}}
+    } {}
+
+    // Run setup for all five tables. Leave a blank line before question 1.
+    void rebuildAll(MySqlFacade& db) const {
+        std::cout << "Creating and loading tables...\n";
+        for (const TableDefinition& table : tables) {
+            table.rebuild(db);
         }
-        std::cout << std::endl;                                    // blank line before query 1
+        std::cout << '\n';
     }
 
 private:
-    std::vector<TableDefinition> tables;   // the five tables in load order
-
-    // Student7: from student.SQL (11 rows).
-    static TableDefinition makeStudent() {
-        return TableDefinition("Student7",                         // table name
-            "CREATE TABLE Student7 (StdNo CHAR(11), StdFirstName VARCHAR(50), StdLastName VARCHAR(50), "
-            "StdCity VARCHAR(50), StdState CHAR(2), StdZip CHAR(10), StdMajor CHAR(6), StdClass CHAR(6), "
-            "StdGPA DECIMAL(3,2) DEFAULT 0, PRIMARY KEY (StdNo))",  // same columns and types as student.SQL
-            "INSERT INTO Student7 (StdNo, StdFirstName, StdLastName, StdCity, StdState, StdMajor, StdClass, StdGPA, StdZip) VALUES "
-            "('123-45-6789', 'HOMER', 'WELLS', 'SEATTLE', 'WA', 'IS', 'FR', 3.00, '98121-1111'), "
-            "('124-56-7890', 'BOB', 'NORBERT', 'BOTHELL', 'WA', 'FIN', 'JR', 2.70, '98011-2121'), "
-            "('234-56-7890', 'CANDY', 'KENDALL', 'TACOMA', 'WA', 'ACCT', 'JR', 3.50, '99042-3321'), "
-            "('345-67-8901', 'WALLY', 'KENDALL', 'SEATTLE', 'WA', 'IS', 'SR', 2.80, '98123-1141'), "
-            "('456-78-9012', 'JOE', 'ESTRADA', 'SEATTLE', 'WA', 'FIN', 'SR', 3.20, '98121-2333'), "
-            "('567-89-0123', 'MARIAH', 'DODGE', 'SEATTLE', 'WA', 'IS', 'JR', 3.60, '98114-0021'), "
-            "('678-90-1234', 'TESS', 'DODGE', 'REDMOND', 'WA', 'ACCT', 'SO', 3.30, '98116-2344'), "
-            "('789-01-2345', 'ROBERTO', 'MORALES', 'SEATTLE', 'WA', 'FIN', 'JR', 2.50, '98121-2212'), "
-            "('876-54-3210', 'CRISTOPHER', 'COLAN', 'SEATTLE', 'WA', 'IS', 'SR', 4.00, '98114-1332'), "
-            "('890-12-3456', 'LUKE', 'BRAZZI', 'SEATTLE', 'WA', 'IS', 'SR', 2.20, '98116-0021'), "
-            "('901-23-4567', 'WILLIAM', 'PILGRIM', 'BOTHELL', 'WA', 'IS', 'SO', 3.80, '98113-1885')");  // all 11 students
-    }
-
-    // Faculty7: from faculty.SQL (6 rows).
-    static TableDefinition makeFaculty() {
-        return TableDefinition("Faculty7",                         // table name
-            "CREATE TABLE Faculty7 (FacNo CHAR(11), FacFirstName VARCHAR(30), FacLastName VARCHAR(30), "
-            "FacCity VARCHAR(30), FacState CHAR(2), FacDept CHAR(10), FacRank CHAR(4), FacSalary DECIMAL(10,2), "
-            "FacSupervisor CHAR(11), FacHireDate DATE, FacZipCode CHAR(10), PRIMARY KEY (FacNo))",  // same as faculty.SQL
-            "INSERT INTO Faculty7 (FacNo, FacFirstName, FacLastName, FacCity, FacState, FacDept, FacRank, FacSalary, "
-            "FacSupervisor, FacHireDate, FacZipCode) VALUES "
-            "('543-21-0987', 'VICTORIA', 'EMMANUEL', 'BOTHELL', 'WA', 'MS', 'PROF', 120000.0, NULL, '2008-04-15', '98011-2242'), "
-            "('765-43-2109', 'NICKI', 'MACON', 'BELLEVUE', 'WA', 'FIN', 'PROF', 65000.00, NULL, '2009-04-11', '98015-9945'), "
-            "('654-32-1098', 'LEONARD', 'FIBON', 'SEATTLE', 'WA', 'MS', 'ASSC', 70000.00, '543-21-0987', '2006-05-01', '98121-0094'), "
-            "('098-76-5432', 'LEONARD', 'VINCE', 'SEATTLE', 'WA', 'MS', 'ASST', 35000.00, '654-32-1098', '2007-04-10', '98111-9921'), "
-            "('876-54-3210', 'CRISTOPHER', 'COLAN', 'SEATTLE', 'WA', 'MS', 'ASST', 40000.00, '654-32-1098', '2011-03-01', '98114-1332'), "
-            "('987-65-4321', 'JULIA', 'MILLS', 'SEATTLE', 'WA', 'FIN', 'ASSC', 75000.00, '765-43-2109', '2012-03-15', '98114-9954')");  // all 6 professors
-    }
-
-    // Course7: from course.SQL (7 rows).
-    static TableDefinition makeCourse() {
-        return TableDefinition("Course7",                          // table name
-            "CREATE TABLE Course7 (CourseNo CHAR(6), CrsDesc VARCHAR(50), CrsUnits INTEGER, PRIMARY KEY (CourseNo))",  // same as course.SQL
-            "INSERT INTO Course7 (CourseNo, CrsDesc, CrsUnits) VALUES "
-            "('FIN300', 'FUNDAMENTALS OF FINANCE', 4), "
-            "('FIN450', 'PRINCIPLES OF INVESTMENTS', 4), "
-            "('FIN480', 'CORPORATE FINANCE', 4), "
-            "('IS320', 'FUNDAMENTALS OF BUSINESS PROGRAMMING', 4), "
-            "('IS460', 'SYSTEMS ANALYSIS', 4), "
-            "('IS470', 'BUSINESS DATA COMMUNICATIONS', 4), "
-            "('IS480', 'FUNDAMENTALS OF DATABASE MANAGEMENT', 4)");  // all 7 courses
-    }
-
-    // Offering7: from offering.SQL (13 rows).
-    static TableDefinition makeOffering() {
-        return TableDefinition("Offering7",                        // table name
-            "CREATE TABLE Offering7 (OfferNo INTEGER, CourseNo CHAR(6), OffTerm CHAR(6), OffYear INTEGER, "
-            "OffLocation VARCHAR(30), OffTime VARCHAR(10), FacNo CHAR(11), OffDays CHAR(6) DEFAULT 'MW', "
-            "PRIMARY KEY (OfferNo))",                              // same as offering.SQL
-            "INSERT INTO Offering7 (OfferNo, CourseNo, OffTerm, OffYear, OffLocation, OffTime, FacNo, OffDays) VALUES "
-            "(1111, 'IS320', 'SUMMER', 2020, 'BLM302', '10:30:00', NULL, 'MW'), "
-            "(1234, 'IS320', 'FALL', 2019, 'BLM302', '10:30:00', '098-76-5432', 'MW'), "
-            "(2222, 'IS460', 'SUMMER', 2019, 'BLM412', '13:30:00', NULL, 'TTH'), "
-            "(3333, 'IS320', 'SPRING', 2020, 'BLM214', '08:30:00', '098-76-5432', 'MW'), "
-            "(4321, 'IS320', 'FALL', 2019, 'BLM214', '15:30:00', '098-76-5432', 'TTH'), "
-            "(4444, 'IS320', 'WINTER', 2020, 'BLM302', '15:30:00', '543-21-0987', 'TTH'), "
-            "(5555, 'FIN300', 'WINTER', 2020, 'BLM207', '08:30:00', '765-43-2109', 'MW'), "
-            "(5678, 'IS480', 'WINTER', 2020, 'BLM302', '10:30:00', '987-65-4321', 'MW'), "
-            "(5679, 'IS480', 'SPRING', 2020, 'BLM412', '15:30:00', '876-54-3210', 'TTH'), "
-            "(6666, 'FIN450', 'WINTER', 2020, 'BLM212', '10:30:00', '987-65-4321', 'TTH'), "
-            "(7777, 'FIN480', 'SPRING', 2020, 'BLM305', '13:30:00', '765-43-2109', 'MW'), "
-            "(8888, 'IS320', 'SUMMER', 2020, 'BLM405', '13:30:00', '654-32-1098', 'MW'), "
-            "(9876, 'IS460', 'SPRING', 2020, 'BLM307', '13:30:00', '654-32-1098', 'TTH')");  // all 13 offerings
-    }
-
-    // Enrollment7: from enrollment.SQL (38 rows).
-    static TableDefinition makeEnrollment() {
-        return TableDefinition("Enrollment7",                      // table name
-            "CREATE TABLE Enrollment7 (OfferNo INTEGER, StdNo CHAR(11), EnrGrade DECIMAL(3,2), "
-            "PRIMARY KEY (OfferNo, StdNo))",                       // same as enrollment.SQL
-            "INSERT INTO Enrollment7 (OfferNo, StdNo, EnrGrade) VALUES "
-            "(1234, '123-45-6789', 3.30), (1234, '234-56-7890', 3.50), (1234, '345-67-8901', 3.20), "
-            "(1234, '456-78-9012', 3.10), (1234, '567-89-0123', 3.80), (1234, '678-90-1234', 3.40), "
-            "(4321, '123-45-6789', 3.50), (4321, '124-56-7890', 3.20), (4321, '789-01-2345', 3.50), "
-            "(4321, '876-54-3210', 3.10), (4321, '890-12-3456', 3.40), (4321, '901-23-4567', 3.10), "
-            "(5555, '123-45-6789', 3.20), (5555, '124-56-7890', 2.70), "
-            "(5678, '123-45-6789', 3.20), (5678, '234-56-7890', 2.80), (5678, '345-67-8901', 3.30), "
-            "(5678, '456-78-9012', 3.40), (5678, '567-89-0123', 2.60), "
-            "(5679, '123-45-6789', 2.00), (5679, '124-56-7890', 3.70), (5679, '678-90-1234', 3.30), "
-            "(5679, '789-01-2345', 3.80), (5679, '890-12-3456', 2.90), (5679, '901-23-4567', 3.10), "
-            "(6666, '234-56-7890', 3.10), (6666, '567-89-0123', 3.60), "
-            "(7777, '876-54-3210', 3.40), (7777, '890-12-3456', 3.70), (7777, '901-23-4567', 3.40), "
-            "(9876, '124-56-7890', 3.50), (9876, '234-56-7890', 3.20), (9876, '345-67-8901', 3.20), "
-            "(9876, '456-78-9012', 3.40), (9876, '567-89-0123', 2.60), (9876, '678-90-1234', 3.30), "
-            "(9876, '901-23-4567', 4.00), (1111, '901-23-4567', 0.00)");  // all 38 enrollments
-    }
+    std::vector<TableDefinition> tables;
 };
 
 // ---------------------------------------------------------------------------
-// Block: QueryTask
-// Source: Claude Opus 5.5 (unchanged apart from comments, which are mine).
-// One numbered assignment query: the text printed above it, any INSERT or
-// UPDATE that has to run first, and the SELECT whose result is shown.
-// ---------------------------------------------------------------------------
+// QueryTask
+// Holds one question from the assignment. From Justin's code, changed by
+// Codex to send everything through the Facade.
 class QueryTask {
 public:
-    QueryTask(int queryNumber, const std::string& queryText, const std::string& selectStatement)  // number, text, SELECT
-        : number(queryNumber), text(queryText), selectSql(selectStatement) {}  // store them
+    QueryTask(int queryNumber, const std::string& queryText, const std::string& selectStatement)
+        : number(queryNumber), text(queryText), selectSql(selectStatement) {}
 
-    // Add an INSERT/UPDATE to run before the SELECT. Returns *this so it can be chained.
+    // Save any SQL that needs to change the data before the SELECT.
     QueryTask& before(const std::string& modificationStatement) {
-        modifications.push_back(modificationStatement);            // keep it in run order
-        return *this;                                              // lets the caller write task.before(...)
+        modifications.push_back(modificationStatement);
+        return *this;
     }
 
-    // Print "<n>. <text>", run any changes, then run and print the SELECT.
-    void run(DatabaseConnection& db, std::ostream& out) const {
-        out << number << ". " << text << std::endl;                // the required heading line
-        for (std::size_t i = 0; i < modifications.size(); ++i) {   // each INSERT/UPDATE for this query
-            int affected = db.executeUpdate(modifications[i]);     // run it and get the changed-row count
-            out << "(" << affected                                 // show that count
-                << (affected == 1 ? " row affected)" : " rows affected)") << std::endl;  // singular or plural
+    // Print the question and run any changes first.
+    // The SELECT comes after, so the table shows the updated data.
+    void run(MySqlFacade& db, std::ostream& out) const {
+        out << number << ". " << text << '\n';
+        for (std::size_t i = 0; i < modifications.size(); ++i) {
+            std::uint64_t affected = db.sqlCommand(modifications[i]).affectedRows;
+            out << "(" << affected // how many rows changed?
+                << (affected == 1 ? " row affected)" : " rows affected)") << '\n';
         }
-        ResultTable result = db.executeQuery(selectSql);           // run the SELECT and copy its result
-        result.print(out);                                         // print it as a table
-        out << std::endl;                                          // blank line before the next query
+        db.sqlCommand(selectSql).table.print(out); // show the result after any changes
+        out << '\n'; // blank line before the next question
     }
 
 private:
-    int number;                               // query number, 1 to 12
-    std::string text;                         // query wording from the assignment
-    std::string selectSql;                    // SELECT whose result is printed
-    std::vector<std::string> modifications;   // INSERT/UPDATE statements run first
+    int number; // question number
+    std::string text; // wording from the assignment
+    std::string selectSql; // gets the rows to print
+    std::vector<std::string> modifications; // changes to run first, if there are any
 };
 
 // ---------------------------------------------------------------------------
-// Block: QueryCatalog
-// Source: Claude Opus 5.5, changed by Justin Whitaker.
-// Changes: query 12 now finds Bob Norbert by his primary key StdNo as well as
-// his name, so it updates exactly his row even if another student shared the
-// name; queries 3 and 5 are sorted by last name so their row order does not
-// depend on how the server happens to store the rows.
-// The query wording printed for each number is copied from the assignment.
-// ---------------------------------------------------------------------------
+// QueryCatalog
+// Run these twelve queries in assignment order. The wording and queries
+// come from Justin's Assignment 7 and were adapted by Codex for the 8 tables.
+// Updated question 7 with Codex to use IDs.
 class QueryCatalog {
 public:
-    QueryCatalog() {                                               // build all twelve queries in order
-        // Query 1: every column for students whose major is IS.
+    QueryCatalog() {
+
+        // Q1. Show student records for the IS major.
         tasks.push_back(QueryTask(1,
             "Retrieve all student information for those whose major is 'IS' from the Student table.",
-            "SELECT * FROM Student7 WHERE StdMajor = 'IS'"));
+            "SELECT * FROM Student8 WHERE StdMajor = 'IS'"));
 
-        // Query 2: group Enrollment7 rows by student; keep students with more than 2 rows.
+        // Q2. Count enrollment records for each student and keep counts above two.
         tasks.push_back(QueryTask(2,
             "Retrieve the student numbers (StdNo) of students who have enrolled in more than two courses from the Enrollment table.",
-            "SELECT StdNo FROM Enrollment7 GROUP BY StdNo HAVING COUNT(*) > 2 ORDER BY StdNo"));
+            "SELECT StdNo FROM Enrollment8 GROUP BY StdNo HAVING COUNT(*) > 2 ORDER BY StdNo"));
 
-        // Query 3: hired in 2010 or earlier = more than 15 years by 2025 (the assignment's own rule).
+        // Q3. The assignment includes anyone hired in 2010 or earlier.
         tasks.push_back(QueryTask(3,
             "List the first and last names of all professors from the Faculty table who have been employed for more than 15 years as of 2025, including those hired in 2010 or earlier.",
-            "SELECT FacFirstName, FacLastName FROM Faculty7 WHERE YEAR(FacHireDate) <= 2010 "
+            "SELECT FacFirstName, FacLastName FROM Faculty8 WHERE YEAR(FacHireDate) <= 2010 "
             "ORDER BY FacLastName, FacFirstName"));
 
-        // Query 4: Summer 2020 offerings; DISTINCT lists IS320 once even though it was offered twice.
+        // Q4. Show each course number once even if it has multiple summer offerings.
         tasks.push_back(QueryTask(4,
             "Retrieve all course numbers from the Offering table that were offered in Summer 2020.",
-            "SELECT DISTINCT CourseNo FROM Offering7 WHERE OffTerm = 'SUMMER' AND OffYear = 2020"));
+            "SELECT DISTINCT CourseNo FROM Offering8 WHERE OffTerm = 'SUMMER' AND OffYear = 2020"));
 
-        // Query 5: FacZipCode holds ZIP+4 values (98114-1332), so match the first five digits.
+        // Q5: use the first five ZIP digits so ZIP+4 still counts
         tasks.push_back(QueryTask(5,
             "List the first and last names of all professors from the Faculty table who live in Zip code 98114.",
-            "SELECT FacFirstName, FacLastName FROM Faculty7 WHERE FacZipCode LIKE '98114%' "
+            "SELECT FacFirstName, FacLastName FROM Faculty8 WHERE FacZipCode LIKE '98114%' "
             "ORDER BY FacLastName, FacFirstName"));
 
-        // Query 6: the highest GPA that is still below the overall highest GPA.
+        // Q6. Find the largest GPA below the highest one.
         tasks.push_back(QueryTask(6,
             "Retrieve the second-highest GPA from the Student table.",
-            "SELECT MAX(StdGPA) AS SecondHighestGPA FROM Student7 "
-            "WHERE StdGPA < (SELECT MAX(StdGPA) FROM Student7)"));
+            "SELECT MAX(StdGPA) AS SecondHighestGPA FROM Student8 "
+            "WHERE StdGPA < (SELECT MAX(StdGPA) FROM Student8)"));
 
-        // Query 7: people whose first AND last name are in both tables (a join, since MySQL 5.7 has no INTERSECT).
+        // Q7: check the ID so two different people with the same name do not count.
         tasks.push_back(QueryTask(7,
             "Retrieve the first and last names of individuals who appear in both the Student and Faculty tables.",
-            "SELECT DISTINCT S.StdFirstName AS FirstName, S.StdLastName AS LastName "
-            "FROM Student7 S INNER JOIN Faculty7 F "
-            "ON S.StdFirstName = F.FacFirstName AND S.StdLastName = F.FacLastName"));
+            "SELECT S.StdFirstName AS FirstName, S.StdLastName AS LastName "
+            "FROM Student8 S INNER JOIN Faculty8 F "
+            "ON S.StdNo = F.FacNo ORDER BY S.StdNo"));
 
-        // Query 8: LEFT JOIN keeps students with no enrollments; COUNT(E.OfferNo) gives them 0.
+        // Q8: keep students with no enrollments so they show up with a count of 0
         tasks.push_back(QueryTask(8,
             "Retrieve the student number (StdNo), first and last names, and the number of selected courses from the Student and Enrollment tables.",
             "SELECT S.StdNo, S.StdFirstName, S.StdLastName, COUNT(E.OfferNo) AS NumCourses "
-            "FROM Student7 S LEFT JOIN Enrollment7 E ON S.StdNo = E.StdNo "
+            "FROM Student8 S LEFT JOIN Enrollment8 E ON S.StdNo = E.StdNo "
             "GROUP BY S.StdNo, S.StdFirstName, S.StdLastName ORDER BY S.StdNo"));
 
-        // Query 9: highest salary first, keep the first three rows.
+        // Q9. Sort salaries from highest to lowest and keep the first three.
         tasks.push_back(QueryTask(9,
             "Retrieve the first and last names of professors, along with their salaries, for the top three highest-paid professors from the Faculty table.",
-            "SELECT FacFirstName, FacLastName, FacSalary FROM Faculty7 ORDER BY FacSalary DESC LIMIT 3"));
+            "SELECT FacFirstName, FacLastName, FacSalary FROM Faculty8 ORDER BY FacSalary DESC LIMIT 3"));
 
-        // Query 10: add ALICE SMITH (junior = JR, major CS), then show the whole Student7 table.
+        // Q10. Add Alice as a junior CS student, then show the student table.
         tasks.push_back(QueryTask(10,
             "Insert a junior CS student named ALICE SMITH from TOPEKA, KS, Zip 66610-1234, with student number 888-88-8888 and a GPA of 3.85 into the Student table. Then display the updated table using SELECT * FROM Student.",
-            "SELECT * FROM Student7")
-            .before("INSERT INTO Student7 (StdNo, StdFirstName, StdLastName, StdCity, StdState, StdZip, "
+            "SELECT * FROM Student8")
+            .before("INSERT INTO Student8 (StdNo, StdFirstName, StdLastName, StdCity, StdState, StdZip, "
                     "StdMajor, StdClass, StdGPA) VALUES ('888-88-8888', 'ALICE', 'SMITH', 'TOPEKA', 'KS', "
                     "'66610-1234', 'CS', 'JR', 3.85)"));
 
-        // Query 11: students with no matching Enrollment7 row (after query 10 this is ALICE SMITH).
+        // Q11. Show students whose IDs have no enrollment record.
         tasks.push_back(QueryTask(11,
             "Retrieve all student information from the Student table for students who do not have any enrollment records in the Enrollment table.",
-            "SELECT * FROM Student7 S WHERE NOT EXISTS "
-            "(SELECT 1 FROM Enrollment7 E WHERE E.StdNo = S.StdNo)"));
+            "SELECT * FROM Student8 S WHERE NOT EXISTS "
+            "(SELECT 1 FROM Enrollment8 E WHERE E.StdNo = S.StdNo)"));
 
-        // Query 12: move Bob Norbert (StdNo 124-56-7890) to Overland Park. The assignment gives no
-        // zip code, so 66210 (an Overland Park zip) is used; StdState also becomes KS because he left WA.
+        // Q12. Use Bob's ID and name to find his record, change his address, and show the table.
         tasks.push_back(QueryTask(12,
             "Student BOB NORBERT has moved to Overland Park, Kansas (KS). Update the StdCity and StdZip fields in the Student table to reflect this change, and then display the updated table using SELECT * FROM Student.",
-            "SELECT * FROM Student7")
-            .before("UPDATE Student7 SET StdCity = 'OVERLAND PARK', StdState = 'KS', StdZip = '66210' "
+            "SELECT * FROM Student8")
+            .before("UPDATE Student8 SET StdCity = 'OVERLAND PARK', StdState = 'KS', StdZip = '66210' "
                     "WHERE StdNo = '124-56-7890' AND StdFirstName = 'BOB' AND StdLastName = 'NORBERT'"));
     }
 
-    // Run the twelve queries in order and print each one.
-    void runAll(DatabaseConnection& db, std::ostream& out) const {
-        for (std::size_t i = 0; i < tasks.size(); ++i) {           // queries 1 through 12
-            tasks[i].run(db, out);                                 // heading, any changes, then the result table
+    // Run all twelve questions in order using the same Facade.
+    void runAll(MySqlFacade& db, std::ostream& out) const {
+        for (std::size_t i = 0; i < tasks.size(); ++i) {
+            tasks[i].run(db, out);
         }
     }
 
 private:
-    std::vector<QueryTask> tasks;   // the twelve queries in assignment order
+    std::vector<QueryTask> tasks;
 };
 
 // ---------------------------------------------------------------------------
-// Block: Assignment7App
-// Source: Claude Opus 5.5, changed by Justin Whitaker.
-// Changes: the server address is a named constant, and the table builder is
-// a local object so its SQL text is freed before the queries start.
-// ---------------------------------------------------------------------------
-class Assignment7App {
+// Assignment8App
+// Connect, set up the tables and run all twelve questions.
+// From Justin's program, changed with Codex.
+class Assignment8App {
 public:
-    Assignment7App() : database(SERVER_URL) {}                     // point the connection at the EECS server
-
-    // Run the whole program and return the exit status (0 = success).
-    int run(int argc, char* argv[]) {
-        try {                                                      // any failure below jumps to a catch block
-            Credentials credentials = prompter.obtain(argc, argv); // username and hidden password
-            database.open(credentials);                            // log in and USE the user's database
-            std::cout << "Connected to " << SERVER_URL << ", database "
-                      << credentials.getDatabase() << "." << std::endl << std::endl;  // confirm the login worked
-            {                                                      // inner scope: initializer only lives here
-                DatabaseInitializer initializer;                   // the five table definitions
-                initializer.rebuildAll(database);                  // drop, create and load the tables
-            }                                                      // initializer and its SQL text are freed here
-            queries.runAll(database, std::cout);                   // queries 1-12 with their result tables
-            return 0;                                              // everything worked
-        } catch (const sql::SQLException& e) {                     // the server rejected a login or a statement
-            std::cerr << "MySQL error: " << e.what()               // the server's message
-                      << " (MySQL error code " << e.getErrorCode() // its numeric error code
-                      << ", SQLState " << e.getSQLState() << ")" << std::endl;  // and the standard SQL state
-            return 1;                                              // report failure to the shell
-        } catch (const std::exception& e) {                        // input problems and anything else
-            std::cerr << "Error: " << e.what() << std::endl;       // print what went wrong
-            return 1;                                              // report failure to the shell
+    // main() calls this to run the assignment and report whether it worked.
+    int run() const {
+        try {
+            const PasswordPrompt prompt;
+            MySqlFacade database(prompt.read());
+            std::cout << "Connected to tcp://mysql.eecs.ku.edu:3306, database "
+                      << "348f26_f969t007.\n\n";
+            // Only keep the INSERT commands during setup. They go away
+            // before the questions start.
+            {
+                const DatabaseInitializer initializer; // get the five INSERTs ready first
+                initializer.rebuildAll(database);
+            } // the INSERTs go away here
+            const QueryCatalog queries;
+            queries.runAll(database, std::cout);
+            return 0; // the whole report ran
+        } catch (const sql::SQLException& error) { // SQL errors have a code and state too
+            std::cerr << "MySQL error: " << error.what()
+                      << " (MySQL error code " << error.getErrorCode()
+                      << ", SQLState " << error.getSQLState() << ")\n";
+            return 1; // tell the shell the run failed
+        } catch (const std::exception& error) { // other errors just need the message
+            std::cerr << "Error: " << error.what() << '\n';
+            return 1;
         }
     }
-
-private:
-    static const char* const SERVER_URL;  // address of the EECS MySQL server
-    CredentialPrompter prompter;          // reads the username and password
-    DatabaseConnection database;          // the open connection and its Statement
-    QueryCatalog queries;                 // the twelve queries
 };
 
-const char* const Assignment7App::SERVER_URL = "tcp://mysql.eecs.ku.edu:3306";  // EECS MySQL host, default MySQL port
-
 // ---------------------------------------------------------------------------
-// Block: main
-// Source: Claude Opus 5.5 (unchanged apart from comments, which are mine).
-// ---------------------------------------------------------------------------
-int main(int argc, char* argv[]) {
-    Assignment7App app;                   // create the program object
-    return app.run(argc, argv);           // run it and pass its exit status back to the shell
+// Program entry point
+// From Justin's code and Codex.
+int main() {
+    const Assignment8App app; // create app
+    return app.run(); // run it and pass the status back
 }
